@@ -144,6 +144,9 @@ class Agent():
         }
         return action
 
+    def update(self, obs=None, action=None, step_info=None):
+        return None
+
 
 
 class BasicAgent(Agent):
@@ -326,7 +329,17 @@ class NewAgent(Agent):
     """自定义 Agent 模板（待学生实现）"""
     
     def __init__(self):
-        pass
+        super().__init__()
+        self.cem_samples = 60
+        self.cem_elite_frac = 0.2
+        self.cem_iters = 4
+        self.min_std = np.array([0.2, 5.0, 2.0, 0.01, 0.01])
+        self.v_ct_coef = 1.2
+        self.v_op_coef = 0.6
+        self.pocket_bias = {}
+        self.lr = 0.1
+        self.decay = 0.98
+        self.last_ctx = None
     
     def decision(self, balls=None, my_targets=None, table=None):
         """决策方法
@@ -337,4 +350,252 @@ class NewAgent(Agent):
         返回：
             dict: {'V0', 'phi', 'theta', 'a', 'b'}
         """
-        return self._random_action()
+        if balls is None or my_targets is None or table is None:
+            return self._random_action()
+
+        last_state_snapshot = {bid: copy.deepcopy(ball) for bid, ball in balls.items()}
+
+        remaining_own = [bid for bid in my_targets if balls[bid].state.s != 4]
+        if len(remaining_own) == 0:
+            my_targets = ["8"]
+
+        cue_pos = np.array(balls['cue'].state.rvw[0])
+
+        def seg_dist_point(p, a, b):
+            p = np.array(p[:2]); a = np.array(a[:2]); b = np.array(b[:2])
+            ab = b - a
+            t = np.clip(np.dot(p - a, ab) / (np.dot(ab, ab) + 1e-9), 0.0, 1.0)
+            proj = a + t * ab
+            return float(np.linalg.norm(p - proj))
+
+        def is_blocked(a, b, exclude_ids):
+            for other_id, other_ball in balls.items():
+                if other_id in exclude_ids:
+                    continue
+                if other_ball.state.s == 4:
+                    continue
+                if seg_dist_point(other_ball.state.rvw[0], a, b) < 0.06:
+                    return True
+            return False
+
+        target_ball_id = None
+        target_ball_pos = None
+        chosen_pocket_center = None
+        best_target_score = -1e9
+
+        pockets = list(table.pockets.values())
+        xs = [float(p.center[0]) for p in pockets]
+        ys = [float(p.center[1]) for p in pockets]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        def reflect_pk(pk, axis, val):
+            r = np.array(pk, dtype=float)
+            if axis == 'x':
+                r[0] = 2.0 * val - r[0]
+            else:
+                r[1] = 2.0 * val - r[1]
+            return r
+        for bid in my_targets:
+            if balls[bid].state.s == 4:
+                continue
+            obj_pos = np.array(balls[bid].state.rvw[0])
+            if is_blocked(cue_pos, obj_pos, exclude_ids={bid, 'cue'}):
+                continue
+            for pocket in pockets:
+                pk = np.array(pocket.center)
+                if not is_blocked(obj_pos, pk, exclude_ids={bid, 'cue'}):
+                    v_co = obj_pos[:2] - cue_pos[:2]
+                    v_op = pk[:2] - obj_pos[:2]
+                    cos_ang = 0.0
+                    if np.linalg.norm(v_co) > 1e-6 and np.linalg.norm(v_op) > 1e-6:
+                        cos_ang = float(np.dot(v_co, v_op) / (np.linalg.norm(v_co) * np.linalg.norm(v_op)))
+                    score = 2.0 * cos_ang - 0.2 * np.linalg.norm(v_co) - 0.3 * np.linalg.norm(v_op)
+                    if score > best_target_score:
+                        best_target_score = score
+                        target_ball_id = bid
+                        target_ball_pos = obj_pos
+                        chosen_pocket_center = pk
+                for axis, val in [('x', min_x), ('x', max_x), ('y', min_y), ('y', max_y)]:
+                    rpk = reflect_pk(pk, axis, val)
+                    if is_blocked(obj_pos, rpk, exclude_ids={bid, 'cue'}):
+                        continue
+                    v_co = obj_pos[:2] - cue_pos[:2]
+                    v_op = rpk[:2] - obj_pos[:2]
+                    cos_ang = 0.0
+                    if np.linalg.norm(v_co) > 1e-6 and np.linalg.norm(v_op) > 1e-6:
+                        cos_ang = float(np.dot(v_co, v_op) / (np.linalg.norm(v_co) * np.linalg.norm(v_op)))
+                    score = 1.5 * cos_ang - 0.25 * np.linalg.norm(v_co) - 0.35 * np.linalg.norm(v_op)
+                    if score > best_target_score:
+                        best_target_score = score
+                        target_ball_id = bid
+                        target_ball_pos = obj_pos
+                        chosen_pocket_center = rpk
+
+        if target_ball_id is None:
+            return self._random_action()
+
+        dx = target_ball_pos[0] - cue_pos[0]
+        dy = target_ball_pos[1] - cue_pos[1]
+        phi0 = (math.degrees(math.atan2(dy, dx)) + 360.0) % 360.0
+        dist_ct = max(1e-3, np.linalg.norm(target_ball_pos[:2] - cue_pos[:2]))
+        dist_op = 0.0
+        if chosen_pocket_center is not None:
+            dist_op = float(np.linalg.norm(chosen_pocket_center[:2] - target_ball_pos[:2]))
+        V0_0 = float(np.clip(2.0 + self.v_ct_coef * dist_ct + self.v_op_coef * dist_op, 0.5, 8.0))
+        theta0 = 0.0
+        a0 = 0.0
+        b0 = 0.0
+        if chosen_pocket_center is not None:
+            key = (round(float(chosen_pocket_center[0]), 3), round(float(chosen_pocket_center[1]), 3))
+            bias = self.pocket_bias.get(key, {'phi': 0.0, 'a': 0.0, 'b': 0.0})
+            phi0 = (phi0 + float(bias['phi'])) % 360.0
+            a0 = float(bias['a'])
+            b0 = float(bias['b'])
+
+        mean = np.array([V0_0, phi0, theta0, a0, b0], dtype=float)
+        std = np.array([1.5, 25.0, 8.0, 0.06, 0.06], dtype=float)
+
+        def clip_params(x):
+            x = np.array(x, dtype=float)
+            x[0] = np.clip(x[0], 0.5, 8.0)
+            x[1] = x[1] % 360.0
+            x[2] = np.clip(x[2], 0.0, 90.0)
+            x[3] = np.clip(x[3], -0.5, 0.5)
+            x[4] = np.clip(x[4], -0.5, 0.5)
+            return x
+
+        def evaluate_params(params):
+            sim_balls = {bid: copy.deepcopy(ball) for bid, ball in balls.items()}
+            sim_table = copy.deepcopy(table)
+            cue = pt.Cue(cue_ball_id="cue")
+            shot = pt.System(table=sim_table, balls=sim_balls, cue=cue)
+            try:
+                cue.set_state(V0=float(params[0]), phi=float(params[1]), theta=float(params[2]), a=float(params[3]), b=float(params[4]))
+                pt.simulate(shot, inplace=True)
+            except Exception:
+                return -500.0, None
+            score = analyze_shot_for_reward(shot=shot, last_state=last_state_snapshot, player_targets=my_targets)
+            return float(score), params
+
+        best_score = -1e9
+        best_params = mean.copy()
+
+        for _ in range(self.cem_iters):
+            samples = np.random.randn(self.cem_samples, 5) * std + mean
+            samples = np.array([clip_params(s) for s in samples])
+            scores = []
+            for s in samples:
+                sc, _ = evaluate_params(s)
+                scores.append(sc)
+                if sc > best_score:
+                    best_score = sc
+                    best_params = s
+            scores = np.array(scores)
+            elite_count = max(1, int(self.cem_elite_frac * self.cem_samples))
+            elite_idx = np.argsort(scores)[-elite_count:]
+            elite = samples[elite_idx]
+            mean = elite.mean(axis=0)
+            std = elite.std(axis=0)
+            std = np.maximum(std, self.min_std)
+            mean = clip_params(mean)
+
+        self.last_ctx = {
+            'pocket_key': (round(float(chosen_pocket_center[0]), 3), round(float(chosen_pocket_center[1]), 3)) if chosen_pocket_center is not None else None,
+            'seed': {'V0': float(V0_0), 'phi': float(phi0), 'theta': float(theta0), 'a': float(a0), 'b': float(b0)},
+            'dist_ct': float(dist_ct),
+            'dist_op': float(dist_op)
+        }
+
+        if best_score < 10:
+            return self._random_action()
+
+        return {
+            'V0': float(best_params[0]),
+            'phi': float(best_params[1]),
+            'theta': float(best_params[2]),
+            'a': float(best_params[3]),
+            'b': float(best_params[4]),
+        }
+
+    def update(self, obs=None, action=None, step_info=None):
+        if self.last_ctx is None or action is None or step_info is None:
+            return None
+        key = self.last_ctx['pocket_key']
+        seed = self.last_ctx['seed']
+        good = bool(step_info.get('ME_INTO_POCKET')) and not bool(step_info.get('WHITE_BALL_INTO_POCKET')) and not bool(step_info.get('FOUL_FIRST_HIT')) and not bool(step_info.get('NO_POCKET_NO_RAIL'))
+        sign = 1.0 if good else -1.0
+        self.v_ct_coef = float(np.clip(self.v_ct_coef * (1.0 + 0.02 * sign), 0.3, 2.5))
+        self.v_op_coef = float(np.clip(self.v_op_coef * (1.0 + 0.02 * sign), 0.2, 2.0))
+        dphi = float(action['phi']) - float(seed['phi'])
+        while dphi > 180.0:
+            dphi -= 360.0
+        while dphi < -180.0:
+            dphi += 360.0
+        da = float(action['a']) - float(seed['a'])
+        db = float(action['b']) - float(seed['b'])
+        old = self.pocket_bias.get(key, {'phi': 0.0, 'a': 0.0, 'b': 0.0})
+        new_phi = float(self.decay * old['phi'] + self.lr * dphi)
+        new_a = float(self.decay * old['a'] + self.lr * da)
+        new_b = float(self.decay * old['b'] + self.lr * db)
+        self.pocket_bias[key] = {
+            'phi': np.clip(new_phi, -15.0, 15.0),
+            'a': np.clip(new_a, -0.2, 0.2),
+            'b': np.clip(new_b, -0.2, 0.2)
+        }
+        self.last_ctx = None
+        return None
+
+class PPOAgentAdapter(Agent):
+    def __init__(self, model_path=None):
+        super().__init__()
+        self.model = None
+        self.model_path = model_path
+        self.action_low = np.array([0.5, 0.0, 0.0, -0.5, -0.5], dtype=np.float32)
+        self.action_high = np.array([8.0, 360.0, 90.0, 0.5, 0.5], dtype=np.float32)
+        try:
+            from stable_baselines3 import PPO
+            if model_path is not None:
+                self.model = PPO.load(model_path)
+        except Exception:
+            self.model = None
+    def _encode_obs(self, balls=None, my_targets=None, table=None):
+        if balls is None or my_targets is None or table is None:
+            return None
+        l = float(table.l)
+        w = float(table.w)
+        cue = np.array(balls['cue'].state.rvw[0], dtype=float)
+        feats = [cue[0]/l*2-1, cue[1]/w*2-1]
+        ids = [str(i) for i in range(1,16)]
+        for bid in ids:
+            b = balls[bid]
+            pos = np.array(b.state.rvw[0], dtype=float)
+            sflag = 1.0 if int(b.state.s) == 4 else 0.0
+            feats.extend([pos[0]/l*2-1, pos[1]/w*2-1, sflag])
+        for bid in ids:
+            feats.append(1.0 if bid in my_targets else 0.0)
+        return np.array(feats, dtype=np.float32)
+    def _scale_action(self, a):
+        a = np.array(a, dtype=np.float32)
+        a = np.clip(a, -1.0, 1.0)
+        v = (a + 1.0) / 2.0
+        lo = self.action_low
+        hi = self.action_high
+        return np.array(lo + v*(hi-lo))
+    def decision(self, balls=None, my_targets=None, table=None):
+        if self.model is None:
+            return NewAgent().decision(balls, my_targets, table)
+        obs = self._encode_obs(balls, my_targets, table)
+        if obs is None:
+            return self._random_action()
+        try:
+            action, _ = self.model.predict(obs, deterministic=True)
+            act = self._scale_action(action)
+            return {
+                'V0': float(act[0]),
+                'phi': float(act[1]),
+                'theta': float(act[2]),
+                'a': float(act[3]),
+                'b': float(act[4])
+            }
+        except Exception:
+            return self._random_action()

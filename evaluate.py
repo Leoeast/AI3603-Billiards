@@ -22,13 +22,14 @@ from datetime import datetime
 import random
 
 from poolenv import PoolEnv
-from agent import Agent, BasicAgent, NewAgent
+from agent import Agent, BasicAgent, NewAgent, PPOAgentAdapter
 
 env = PoolEnv()
 results = {'AGENT_A_WIN': 0, 'AGENT_B_WIN': 0, 'SAME': 0}
 n_games = 40
 
-agent_a, agent_b = BasicAgent(), NewAgent()
+agent_a = BasicAgent()
+agent_b = PPOAgentAdapter(model_path=os.path.join('train', 'models', 'ppo_newagent'))
 
 players = [agent_a, agent_b]  # 用于切换先后手
 target_ball_choice = ['solid', 'solid', 'stripe', 'stripe']  # 轮换球型
