@@ -10,7 +10,7 @@ def main():
     env = PoolToolGymEnv(opponent_mode='heuristic', target_ball='solid')
     try:
         from stable_baselines3 import PPO
-        model = PPO.load(args.model)
+        model = PPO.load(args.model, device='cpu')
         wins = 0
         for i in range(args.episodes):
             obs, _ = env.reset()

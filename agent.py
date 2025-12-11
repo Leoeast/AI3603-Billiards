@@ -70,8 +70,13 @@ def analyze_shot_for_reward(shot: pt.System, last_state: dict, player_targets: l
         if ('8' not in opponent_plus_eight):
             opponent_plus_eight.append('8')
             
-        if len(remaining_own_before) > 0 and first_contact_ball_id in opponent_plus_eight:
-            foul_first_hit = True
+        if len(remaining_own_before) > 0:
+            if first_contact_ball_id in opponent_plus_eight:
+                foul_first_hit = True
+        else:
+            if first_contact_ball_id != '8':
+                foul_first_hit = True
+
     
     # 3. 分析碰库
     cue_hit_cushion = False
@@ -555,7 +560,7 @@ class PPOAgentAdapter(Agent):
         try:
             from stable_baselines3 import PPO
             if model_path is not None:
-                self.model = PPO.load(model_path)
+                self.model = PPO.load(model_path, device='cpu')
         except Exception:
             self.model = None
     def _encode_obs(self, balls=None, my_targets=None, table=None):
@@ -573,6 +578,50 @@ class PPOAgentAdapter(Agent):
             feats.extend([pos[0]/l*2-1, pos[1]/w*2-1, sflag])
         for bid in ids:
             feats.append(1.0 if bid in my_targets else 0.0)
+        pockets = list(table.pockets.values())
+        def seg_dist_point(p, a, b):
+            p = np.array(p[:2]); a = np.array(a[:2]); b = np.array(b[:2])
+            ab = b - a
+            t = np.clip(np.dot(p - a, ab) / (np.dot(ab, ab) + 1e-9), 0.0, 1.0)
+            proj = a + t * ab
+            return float(np.linalg.norm(p - proj))
+        def is_blocked(a, b, exclude):
+            for oid, ob in balls.items():
+                if oid in exclude:
+                    continue
+                if int(ob.state.s) == 4:
+                    continue
+                if seg_dist_point(ob.state.rvw[0], a, b) < 0.06:
+                    return True
+            return False
+        cuep = np.array(balls['cue'].state.rvw[0])
+        feas = []
+        for bid in ids:
+            if bid not in my_targets or int(balls[bid].state.s) == 4:
+                feas.append(0.0)
+                continue
+            obj = np.array(balls[bid].state.rvw[0])
+            if is_blocked(cuep, obj, {bid,'cue'}):
+                feas.append(-1.0)
+                continue
+            best = -1e9
+            for pk in pockets:
+                pkc = np.array(pk.center)
+                if is_blocked(obj, pkc, {bid,'cue'}):
+                    continue
+                vco = obj[:2] - cuep[:2]
+                vop = pkc[:2] - obj[:2]
+                cosv = 0.0
+                if np.linalg.norm(vco) > 1e-6 and np.linalg.norm(vop) > 1e-6:
+                    cosv = float(np.dot(vco, vop) / (np.linalg.norm(vco) * np.linalg.norm(vop)))
+                sc = 2.0 * cosv - 0.2 * np.linalg.norm(vco) - 0.3 * np.linalg.norm(vop)
+                if sc > best:
+                    best = sc
+            if best == -1e9:
+                feas.append(-1.0)
+            else:
+                feas.append(float(np.clip(best / 10.0, -1.0, 1.0)))
+        feats.extend(list(np.array(feas, dtype=np.float32)))
         return np.array(feats, dtype=np.float32)
     def _scale_action(self, a):
         a = np.array(a, dtype=np.float32)
